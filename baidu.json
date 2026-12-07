@@ -1,0 +1,32 @@
+{
+ "开户": {
+  "direction": 1
+ },
+ "牛市": {
+  "direction": 1
+ },
+ "炒股": {
+  "direction": 1
+ },
+ "股票": {
+  "direction": 1
+ },
+ "基金": {
+  "direction": 1
+ },
+ "涨停": {
+  "direction": 1
+ },
+ "割肉": {
+  "direction": -1
+ },
+ "熊市": {
+  "direction": -1
+ },
+ "裁员": {
+  "direction": -1
+ },
+ "黄金价格": {
+  "direction": 1
+ }
+}

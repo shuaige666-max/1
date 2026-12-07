@@ -1,0 +1,10 @@
+# 个人数据，不要上传
+.browser_profile/
+data.db
+*.db
+.venv/
+.build/
+build/
+dist/
+__pycache__/
+*.spec
