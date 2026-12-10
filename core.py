@@ -1,4 +1,5 @@
 """采集 + 情绪指数 + 反指检验。GUI(app.py) 和命令行共用。"""
+import hashlib
 import json
 import os
 import random
@@ -70,6 +71,9 @@ def db():
         note_id TEXT, topic TEXT, keyword TEXT, title TEXT, publish_date TEXT, publish_raw TEXT,
         liked INTEGER, collected INTEGER, comments INTEGER, crawled_at TEXT, raw_json TEXT,
         PRIMARY KEY(note_id, topic))""")
+    cols = [r[1] for r in con.execute("PRAGMA table_info(notes)")]
+    if "author" not in cols:
+        con.execute("ALTER TABLE notes ADD COLUMN author TEXT")
     return con
 
 
@@ -111,13 +115,51 @@ def extract(payload):
         ii = c.get("interact_info") or {}
         pub = next((x.get("text") for x in c.get("corner_tag_info") or []
                     if x.get("type") == "publish_time"), None)
+        uid = (c.get("user") or {}).get("user_id") or ""
         out.append(dict(note_id=it.get("id") or c.get("note_id"),
                         title=c.get("display_title") or c.get("title") or "", publish_raw=pub,
                         liked=parse_count(ii.get("liked_count")),
                         collected=parse_count(ii.get("collected_count")),
                         comments=parse_count(ii.get("comment_count")),
-                        raw={k: v for k, v in c.items() if k != "user"}))   # 不存作者
+                        # 作者只存不可逆的哈希，用来识别"同一账号刷屏"，不存昵称/ID
+                        author=hashlib.sha1(uid.encode()).hexdigest()[:12] if uid else "",
+                        raw={k: v for k, v in c.items() if k != "user"}))
     return out
+
+
+# ---------------- 营销号 / 水军过滤 ----------------
+AD_WORDS = ["私信", "私我", "滴滴我", "戳我", "主页", "加v", "vx", "v信", "微信", "带你", "带飞",
+            "免费领", "领取", "资料包", "扣1", "开户福利", "佣金", "万一免五", "低佣",
+            "免五", "课程", "训练营", "陪跑", "代运营", "接单", "招募", "招代理", "合作",
+            "稳赚", "保本高收益", "日入", "月入过万", "躺赚", "带单", "内部消息", "老师"]
+
+
+def is_ad(title):
+    t = (title or "").lower().replace(" ", "")
+    return any(w in t for w in AD_WORDS)
+
+
+def norm_title(t):
+    return re.sub(r"[^\w\u4e00-\u9fff]", "", (t or "").lower())[:20]
+
+
+def clean_notes(df, per_author_day=2):
+    """去掉营销/引流、同标题刷屏（洗稿/矩阵号）、同一账号一天发很多条。返回 (干净数据, 统计)"""
+    n0 = len(df)
+    df = df[~df["title"].map(blocked)]
+    n1 = len(df)
+    df = df[~df["title"].map(is_ad)]
+    n2 = len(df)
+    df = df.assign(_t=df["title"].map(norm_title))
+    df = df[(df["_t"].str.len() < 6) | ~df.duplicated(["_t", "publish_date"])]   # 同一天同标题只留一条
+    n3 = len(df)
+    if "author" in df.columns:
+        has = df["author"].fillna("") != ""
+        capped = df[has].sort_values("liked", ascending=False).groupby(
+            ["author", "publish_date"]).head(per_author_day)
+        df = pd.concat([capped, df[~has]])
+    n4 = len(df)
+    return df.drop(columns="_t"), {"娱乐": n0 - n1, "营销引流": n1 - n2, "重复标题": n2 - n3, "账号刷屏": n3 - n4}
 
 
 # ---------------- 采集 ----------------
@@ -146,54 +188,125 @@ def login(log=print, url="https://www.xiaohongshu.com/explore"):
     log("登录状态已保存。")
 
 
-def crawl(log=print, scrolls=5, stop=lambda: False):
-    from playwright.sync_api import sync_playwright
-    con, topics, total = db(), load_topics(), 0
-    with sync_playwright() as p:
-        ctx = launch(p, viewport={"width": 1200, "height": 850})
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        for topic, cfg in topics.items():
-            for kw in cfg["keywords"]:
-                if stop():
-                    break
-                got = []
-                h = lambda r: got.append(r) if SEARCH_API in r.url and r.status == 200 else None
-                page.on("response", h)
-                page.goto(f"https://www.xiaohongshu.com/search_result?keyword={quote(kw)}"
-                          "&source=web_search_result_notes", wait_until="domcontentloaded")
-                time.sleep(random.uniform(4, 7))
-                try:   # 切到"最新"，统计每日新增
-                    page.get_by_text("筛选", exact=True).first.hover(timeout=3000)
-                    time.sleep(1)
-                    page.get_by_text("最新", exact=True).first.click(timeout=3000)
-                    time.sleep(random.uniform(3, 5))
+async def _alaunch(p, **kw):
+    err = None
+    for ch in ("msedge", "chrome", None):
+        try:
+            return await p.chromium.launch_persistent_context(
+                PROFILE, headless=False, locale="zh-CN", **({"channel": ch} if ch else {}), **kw)
+        except Exception as e:
+            err = e
+    raise RuntimeError(f"找不到可用的浏览器（Edge/Chrome）：{err}")
+
+
+def crawl(log=print, scrolls=3, tabs=2, stop=lambda: False):
+    """快速采集：
+    - 不加载图片/视频/字体（页面快很多）
+    - 等到接口返回就继续，不再固定等待
+    - 增量：翻到上次采集之前的笔记就停止下拉
+    - tabs 个标签页并行（默认2，越多越快，但越容易触发验证码，建议不超过3）"""
+    import asyncio
+    from playwright.async_api import async_playwright
+
+    con, topics = db(), load_topics()
+    last = {r[0]: r[1] for r in con.execute(
+        "SELECT keyword, MAX(publish_date) FROM notes GROUP BY keyword")}
+    jobs = [(t, kw) for t, cfg in topics.items() for kw in dict.fromkeys(cfg["keywords"])]
+    stats = {"total": 0, "fail": 0}
+    t0 = time.time()
+
+    async def one(page, topic, kw):
+        got = []
+
+        async def on_resp(r):
+            if SEARCH_API in r.url and r.status == 200:
+                try:
+                    got.append(await r.json())
                 except Exception:
                     pass
-                for _ in range(scrolls):
-                    page.mouse.wheel(0, random.randint(2500, 4000))
-                    time.sleep(random.uniform(3, 7))
-                page.remove_listener("response", h)
-                now, n = datetime.now(), 0
-                for r in got:
-                    try:
-                        items = extract(r.json())
-                    except Exception:
-                        continue
-                    for it in items:
-                        if not it["note_id"] or blocked(it["title"]):
-                            continue
-                        d = parse_date(it["publish_raw"], now)
-                        con.execute("INSERT OR IGNORE INTO notes VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
-                            it["note_id"], topic, kw, it["title"], d.isoformat() if d else None,
-                            it["publish_raw"], it["liked"], it["collected"], it["comments"],
-                            now.isoformat(timespec="seconds"), json.dumps(it["raw"], ensure_ascii=False)))
-                        n += 1
-                con.commit()
-                total += n
-                log(f"[{topic}] {kw}: {n} 条" + ("" if got else "  ⚠ 没拿到数据，可能未登录/出验证码"))
-                time.sleep(random.uniform(15, 30))
-        ctx.close()
-    log(f"采集完成，共 {total} 条。")
+        page.on("response", on_resp)
+        try:
+            await page.goto(f"https://www.xiaohongshu.com/search_result?keyword={quote(kw)}"
+                            "&source=web_search_result_notes", wait_until="domcontentloaded")
+            for _ in range(40):                       # 最多等 8 秒第一页数据
+                if got:
+                    break
+                await asyncio.sleep(0.2)
+            try:                                      # 切"最新"
+                await page.get_by_text("筛选", exact=True).first.hover(timeout=1500)
+                await page.get_by_text("最新", exact=True).first.click(timeout=1500)
+                n_before = len(got)
+                for _ in range(25):
+                    if len(got) > n_before:
+                        break
+                    await asyncio.sleep(0.2)
+            except Exception:
+                pass
+            since = last.get(kw)
+            for _ in range(scrolls):
+                items = [i for r in got for i in extract(r)]
+                dates = [parse_date(i["publish_raw"]) for i in items[-20:]]
+                dates = [d for d in dates if d]
+                if since and dates and min(dates).isoformat() < since:
+                    break                             # 已翻到上次采过的日期
+                n_before = len(got)
+                await page.mouse.wheel(0, random.randint(3000, 4500))
+                for _ in range(20):
+                    if len(got) > n_before:
+                        break
+                    await asyncio.sleep(0.2)
+                await asyncio.sleep(random.uniform(0.8, 1.8))
+        finally:
+            page.remove_listener("response", on_resp)
+
+        now, n = datetime.now(), 0
+        for payload in got:
+            for it in extract(payload):
+                if not it["note_id"] or blocked(it["title"]):
+                    continue
+                d = parse_date(it["publish_raw"], now)
+                con.execute("INSERT OR IGNORE INTO notes(note_id, topic, keyword, title, publish_date,"
+                            " publish_raw, liked, collected, comments, crawled_at, raw_json, author)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (
+                                it["note_id"], topic, kw, it["title"], d.isoformat() if d else None,
+                                it["publish_raw"], it["liked"], it["collected"], it["comments"],
+                                now.isoformat(timespec="seconds"),
+                                json.dumps(it["raw"], ensure_ascii=False), it["author"]))
+                n += 1
+        con.commit()
+        stats["total"] += n
+        if not got:
+            stats["fail"] += 1
+        log(f"[{topic}] {kw}: {n} 条" + ("" if got else "  ⚠ 没拿到数据（未登录/验证码？）"))
+
+    async def worker(ctx, q):
+        page = await ctx.new_page()
+        while not q.empty() and not stop():
+            topic, kw = q.get_nowait()
+            try:
+                await one(page, topic, kw)
+            except Exception as e:
+                log(f"[{topic}] {kw}: 出错 {e}")
+            if stats["fail"] >= 4:
+                log("连续拿不到数据，可能触发了验证码：请在浏览器里完成验证后重新采集。已停止。")
+                break
+            await asyncio.sleep(random.uniform(2, 5))
+        await page.close()
+
+    async def main():
+        async with async_playwright() as p:
+            ctx = await _alaunch(p, viewport={"width": 1200, "height": 850})
+            await ctx.route("**/*", lambda r: r.abort() if r.request.resource_type in
+                            ("image", "media", "font") else r.continue_())
+            q = asyncio.Queue()
+            for j in jobs:
+                q.put_nowait(j)
+            await asyncio.gather(*[worker(ctx, q) for _ in range(max(1, tabs))])
+            await ctx.close()
+
+    log(f"开始采集 {len(jobs)} 个关键词，{tabs} 个标签页并行")
+    asyncio.run(main())
+    log(f"采集完成，共 {stats['total']} 条，用时 {(time.time() - t0) / 60:.1f} 分钟。")
 
 
 # ---------------- 情绪指数 ----------------
@@ -214,10 +327,13 @@ def _pct(s, win=WIN):
 
 def topic_daily(notes):
     """notes: 单个话题的笔记 -> 每日 热度 / 情绪方向"""
-    notes = notes.assign(lex=notes["title"].map(lex),
-                         w=np.log1p(notes[["liked", "collected", "comments"]].sum(axis=1)) + 1)
+    notes = notes.assign(lex=notes["title"].map(lex),       # 互动权重封顶，防刷赞的爆款主导
+                         w=np.minimum(np.log1p(notes[["liked", "collected", "comments"]].sum(axis=1)) + 1, 8))
     g = notes.groupby("publish_date")
-    d = pd.DataFrame({"n": g.size(),
+    # 热度用"不同作者数"（有作者信息时），比笔记数更抗刷屏
+    heat = g["author"].apply(lambda a: a[a.fillna("") != ""].nunique() + (a.fillna("") == "").sum()) \
+        if "author" in notes.columns else g.size()
+    d = pd.DataFrame({"n": heat,
                       "tone": g.apply(lambda x: np.average(x["lex"], weights=x["w"]), include_groups=False)})
     d.index = pd.to_datetime(d.index)
     d = d.asfreq("D")
@@ -238,7 +354,7 @@ def all_indices():
     con = db()
     df = pd.read_sql("SELECT * FROM notes WHERE publish_date IS NOT NULL", con)
     con.close()
-    df = df[~df["title"].map(blocked)]          # 旧数据里的娱乐内容也剔除
+    df, _ = clean_notes(df)                      # 去娱乐、营销号、洗稿、刷屏
     topics = load_topics()
     return {t: (sentiment_index(d := topic_daily(g), topics.get(t, {}).get("direction", 1)), d)
             for t, g in df.groupby("topic")}
@@ -319,10 +435,10 @@ def newbie_ranking(days=7):
     近N天提及数、占比、相对前4周的加速倍数。只需要几天数据就能看。"""
     targets = load_json("targets.json")
     con = db()
-    df = pd.read_sql("SELECT title, publish_date, liked, collected FROM notes "
+    df = pd.read_sql("SELECT title, publish_date, liked, collected, author FROM notes "
                      "WHERE topic='新手涌入' AND publish_date IS NOT NULL", con)
     con.close()
-    df = df[~df["title"].map(blocked)]
+    df, _ = clean_notes(df)
     if df.empty:
         return pd.DataFrame()
     df["publish_date"] = pd.to_datetime(df["publish_date"])
@@ -437,3 +553,38 @@ def baidu_indices(win=250):
     if parts:
         out["【综合】"] = _pct(pd.concat(parts, axis=1).mean(axis=1), win)
     return out
+
+
+def clean_report():
+    """各类被过滤的数量，给界面显示"""
+    con = db()
+    df = pd.read_sql("SELECT title, publish_date, liked, author FROM notes WHERE publish_date IS NOT NULL", con)
+    con.close()
+    _, st = clean_notes(df)
+    return len(df), st
+
+
+# ---------------- 热度趋势 ----------------
+def heat_trends():
+    """每个话题每天的讨论热度（清洗后不同作者数），以及 7 日均线。"""
+    con = db()
+    df = pd.read_sql("SELECT * FROM notes WHERE publish_date IS NOT NULL", con)
+    con.close()
+    if df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    df, _ = clean_notes(df)
+    daily = {t: topic_daily(g)["n"] for t, g in df.groupby("topic")}
+    raw = pd.DataFrame(daily).fillna(0).sort_index()
+    ma = raw.rolling(7, min_periods=1).mean()
+    rows = []
+    for t in raw.columns:
+        s = raw[t]
+        w1, w0 = s.iloc[-7:].sum(), s.iloc[-14:-7].sum()
+        m30 = ma[t].iloc[-30:]
+        slope = np.polyfit(range(len(m30)), m30.values, 1)[0] / (m30.mean() or 1) * 30 if len(m30) >= 7 else np.nan
+        rows.append({"话题": t, "近7天热度": int(w1),
+                     "环比上周": (w1 - w0) / w0 if w0 else np.nan,
+                     "30天趋势": slope,
+                     "历史分位": (ma[t] <= ma[t].iloc[-1]).mean()})
+    tab = pd.DataFrame(rows).sort_values("环比上周", ascending=False, na_position="last")
+    return ma, tab

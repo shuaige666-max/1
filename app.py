@@ -86,6 +86,12 @@ class App(tk.Tk):
         self.auto, self.at = tk.BooleanVar(), tk.StringVar(value="20:00")
         ttk.Checkbutton(bar, text="每天自动采集", variable=self.auto).pack(side="left", padx=(16, 2))
         ttk.Entry(bar, textvariable=self.at, width=6).pack(side="left")
+        ttk.Label(bar, text="   并行标签页").pack(side="left")
+        self.tabs = tk.IntVar(value=2)
+        ttk.Spinbox(bar, from_=1, to=4, textvariable=self.tabs, width=3).pack(side="left")
+        ttk.Label(bar, text=" 下拉次数").pack(side="left")
+        self.scrolls = tk.IntVar(value=3)
+        ttk.Spinbox(bar, from_=1, to=8, textvariable=self.scrolls, width=3).pack(side="left")
 
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
@@ -97,6 +103,26 @@ class App(tk.Tk):
                               (45, 95, 70, 80, 70, 110, 90, 105, 330))
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.plot1())
         self.chart1 = Chart(t1)
+
+        # --- Tab 热度趋势 ---
+        tt = ttk.Frame(nb); nb.add(tt, text="  热度趋势  ")
+        bt = ttk.Frame(tt, padding=6); bt.pack(fill="x")
+        ttk.Label(bt, text="时间范围").pack(side="left")
+        self.trange = tk.StringVar(value="90天")
+        cb = ttk.Combobox(bt, textvariable=self.trange, values=["30天", "90天", "180天", "全部"], width=6, state="readonly")
+        cb.pack(side="left", padx=4)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.plot_trend())
+        self.tnorm = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bt, text="归一化（各话题按自己的最高点=100，方便比较涨跌）", variable=self.tnorm,
+                        command=self.plot_trend).pack(side="left", padx=8)
+        ttk.Label(bt, text="  表格里按住 Ctrl 可多选话题对比", foreground="#555").pack(side="left")
+        self.ttree = make_tree(tt, ("话题", "近7天热度", "环比上周", "30天趋势", "历史分位"),
+                               (140, 90, 90, 140, 90), height=8)
+        self.ttree.bind("<<TreeviewSelect>>", lambda e: self.plot_trend())
+        self.tfig = Figure(figsize=(10, 3.6), dpi=96)
+        self.tcanvas = FigureCanvasTkAgg(self.tfig, tt)
+        self.tcanvas.get_tk_widget().pack(fill="both", expand=True, padx=6)
+        self.tma = pd.DataFrame()
 
         # --- Tab 2 新手涌入榜 ---
         t2 = ttk.Frame(nb); nb.add(t2, text="  新手涌入榜  ")
@@ -168,7 +194,7 @@ class App(tk.Tk):
         today = datetime.now().date()
         if self.auto.get() and datetime.now().strftime("%H:%M") >= self.at.get() and self._last_auto != today:
             self._last_auto = today
-            self.run_bg(lambda: (core.crawl(self.log), self._analyze()))
+            self.run_bg(lambda: (core.crawl(self.log, self.scrolls.get(), self.tabs.get()), self._analyze()))
         self.after(30_000, self.tick)
 
     def price(self, sym):
@@ -191,8 +217,8 @@ class App(tk.Tk):
         self.run_bg(lambda: core.login(self.log))
 
     def do_crawl(self):
-        self.log("开始采集（会弹出浏览器，别关；话题多，约需 30-60 分钟）")
-        self.run_bg(lambda: (core.crawl(self.log), self._analyze()))
+        self.log("开始采集（会弹出浏览器，别关）。出现验证码就在浏览器里手动完成")
+        self.run_bg(lambda: (core.crawl(self.log, self.scrolls.get(), self.tabs.get()), self._analyze()))
 
     def do_analyze(self):
         self.run_bg(self._analyze)
@@ -215,7 +241,11 @@ class App(tk.Tk):
                     self.log(f"{t} 行情获取失败：{e}")
             rows.append(row)
         nb = core.newbie_ranking()
-        self.ui(lambda: (self.fill1(rows), self.fill2(nb)))
+        n, st = core.clean_report()
+        if n:
+            self.log(f"共 {n} 条笔记，已过滤：" + "，".join(f"{k} {v}" for k, v in st.items()))
+        ma, tab = core.heat_trends()
+        self.ui(lambda: (self.fill1(rows), self.fill2(nb), self.fill_trend(ma, tab)))
         self.log("分析完成" if rows or len(nb) else "还没有小红书数据，请先采集")
 
     def fill1(self, rows):
@@ -235,6 +265,40 @@ class App(tk.Tk):
         if sel and sel[0] in self.cache:
             r = self.cache[sel[0]]
             self.chart1.draw(r["topic"], r["sent"], r.get("close"))
+
+    def fill_trend(self, ma, tab):
+        self.tma = ma
+        self.ttree.delete(*self.ttree.get_children())
+        for _, r in tab.iterrows():
+            ch, sl = r["环比上周"], r["30天趋势"]
+            trend = "-" if pd.isna(sl) else ("↑↑ 快速升温" if sl > .5 else "↑ 升温" if sl > .15 else
+                                             "↓↓ 快速降温" if sl < -.5 else "↓ 降温" if sl < -.15 else "→ 平稳")
+            self.ttree.insert("", "end", iid=r["话题"], values=(
+                r["话题"], r["近7天热度"], "-" if pd.isna(ch) else f"{ch:+.0%}", trend, f"{r['历史分位']:.0%}"))
+        kids = self.ttree.get_children()
+        if kids:
+            self.ttree.selection_set(kids[:3])
+
+    def plot_trend(self):
+        if self.tma.empty:
+            return
+        sel = list(self.ttree.selection()) or list(self.tma.columns[:3])
+        d = self.tma[[c for c in sel if c in self.tma.columns]]
+        days = {"30天": 30, "90天": 90, "180天": 180}.get(self.trange.get())
+        if days:
+            d = d[d.index >= d.index.max() - pd.Timedelta(days=days)]
+        if self.tnorm.get():
+            d = d / d.max().replace(0, 1) * 100
+        self.tfig.clear()
+        ax = self.tfig.add_subplot(111)
+        for c in d.columns:
+            ax.plot(d.index, d[c], lw=1.4, label=c)
+        ax.set_ylabel("热度（归一化）" if self.tnorm.get() else "热度（7日均，作者数）")
+        ax.legend(loc="upper left", fontsize=9)
+        ax.grid(alpha=.2)
+        self.tfig.autofmt_xdate()
+        self.tfig.tight_layout()
+        self.tcanvas.draw()
 
     def fill2(self, nb):
         self.ntree.delete(*self.ntree.get_children())
