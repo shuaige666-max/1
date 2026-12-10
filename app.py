@@ -104,6 +104,27 @@ class App(tk.Tk):
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.plot1())
         self.chart1 = Chart(t1)
 
+        # --- Tab 启动预警 ---
+        ta = ttk.Frame(nb); nb.insert(0, ta, text="  启动预警  ")
+        ttk.Label(ta, padding=6, foreground="#555", wraplength=1120, text=(
+            "盯「宝妈/小白/第一次/排队买」这类新手笔记里各投资品和项目的讨论人数。"
+            "①萌芽：近3天人数是此前的2倍以上 → 加入观察；②加速：3倍以上且连续升温 → 去看价格、成交量是否已经启动；"
+            "③狂热：5倍以上或占新手讨论1/4 → 新手已大量涌入，警惕见顶。采集后出现新预警会弹窗提醒。")).pack(fill="x")
+        self.atree = make_tree(ta, ("阶段", "类别", "方向", "近3天日均人数", "此前日均", "倍数", "连续升温", "占新手讨论", "最新例子"),
+                               (60, 70, 100, 95, 70, 60, 65, 80, 450), height=12)
+        self.atree.bind("<<TreeviewSelect>>", lambda e: self.plot_alert())
+        lower = ttk.Frame(ta); lower.pack(fill="both", expand=True)
+        left = ttk.Frame(lower); left.pack(side="left", fill="y")
+        ttk.Label(left, text="新冒出来的词（不在词表里，最近突然变多）", padding=(6, 2)).pack(anchor="w")
+        self.wtree = make_tree(left, ("词", "近3天人数", "此前同期", "倍数"), (90, 75, 70, 55), height=9)
+        ttk.Label(left, text="预警记录", padding=(6, 2)).pack(anchor="w")
+        self.htree = make_tree(left, ("日期", "方向", "阶段", "倍数"), (85, 90, 60, 55), height=6)
+        self.afig = Figure(figsize=(6, 3), dpi=96)
+        self.acanvas = FigureCanvasTkAgg(self.afig, lower)
+        self.acanvas.get_tk_widget().pack(side="left", fill="both", expand=True, padx=6)
+        self.acache = {}
+        nb.select(0)
+
         # --- Tab 热度趋势 ---
         tt = ttk.Frame(nb); nb.add(tt, text="  热度趋势  ")
         bt = ttk.Frame(tt, padding=6); bt.pack(fill="x")
@@ -115,6 +136,12 @@ class App(tk.Tk):
         self.tnorm = tk.BooleanVar(value=True)
         ttk.Checkbutton(bt, text="归一化（各话题按自己的最高点=100，方便比较涨跌）", variable=self.tnorm,
                         command=self.plot_trend).pack(side="left", padx=8)
+        ttk.Label(bt, text="  叠加：").pack(side="left")
+        self.mkt = tk.StringVar(value="无")
+        cb2 = ttk.Combobox(bt, textvariable=self.mkt, values=["无", "两市成交额", "融资余额"], width=10, state="readonly")
+        cb2.pack(side="left")
+        cb2.bind("<<ComboboxSelected>>", lambda e: self.plot_trend())
+        self.market = {}
         ttk.Label(bt, text="  表格里按住 Ctrl 可多选话题对比", foreground="#555").pack(side="left")
         self.ttree = make_tree(tt, ("话题", "近7天热度", "环比上周", "30天趋势", "历史分位"),
                                (140, 90, 90, 140, 90), height=8)
@@ -245,7 +272,14 @@ class App(tk.Tk):
         if n:
             self.log(f"共 {n} 条笔记，已过滤：" + "，".join(f"{k} {v}" for k, v in st.items()))
         ma, tab = core.heat_trends()
-        self.ui(lambda: (self.fill1(rows), self.fill2(nb), self.fill_trend(ma, tab)))
+        sig, words = core.launch_signals(), core.new_words()
+        new, hist = core.record_alerts(sig) if len(sig) else ([], pd.DataFrame())
+        if not self.market:
+            self.market = core.market_series()
+            if not self.market:
+                self.log("成交额/融资余额获取失败（不影响其他功能）")
+        self.ui(lambda: (self.fill1(rows), self.fill2(nb), self.fill_trend(ma, tab),
+                         self.fill_alerts(sig, words, hist), self.popup(new)))
         self.log("分析完成" if rows or len(nb) else "还没有小红书数据，请先采集")
 
     def fill1(self, rows):
@@ -265,6 +299,54 @@ class App(tk.Tk):
         if sel and sel[0] in self.cache:
             r = self.cache[sel[0]]
             self.chart1.draw(r["topic"], r["sent"], r.get("close"))
+
+    def fill_alerts(self, sig, words, hist):
+        self.acache = {}
+        self.atree.delete(*self.atree.get_children())
+        for _, r in sig.iterrows():
+            self.acache[r["方向"]] = r
+            f = lambda v, fmt: "-" if pd.isna(v) else format(v, fmt)
+            self.atree.insert("", "end", iid=r["方向"], tags=(r["阶段"],), values=(
+                r["阶段"], r["类别"], r["方向"], f(r["近3天日均人数"], ".1f"), f(r["此前日均"], ".1f"),
+                f(r["倍数"], ".1f") + ("x" if pd.notna(r["倍数"]) else ""), f"{r['连续升温天数']}天",
+                f"{r['占新手讨论']:.0%}", r["例子"]))
+        self.atree.tag_configure("③狂热", background="#f8d7da")
+        self.atree.tag_configure("②加速", background="#fde9c8")
+        self.atree.tag_configure("①萌芽", background="#fff8d6")
+        self.wtree.delete(*self.wtree.get_children())
+        for _, r in words.iterrows():
+            self.wtree.insert("", "end", values=(r["词"], r["近3天人数"], r["此前同期"], f"{r['倍数']:.1f}x"))
+        self.htree.delete(*self.htree.get_children())
+        for _, r in hist.head(30).iterrows():
+            self.htree.insert("", "end", values=(r["day"], r["target"], r["stage"], f"{r['ratio']:.1f}x"))
+        kids = self.atree.get_children()
+        if kids:
+            self.atree.selection_set(kids[0])
+
+    def plot_alert(self):
+        sel = self.atree.selection()
+        if not sel or sel[0] not in self.acache:
+            return
+        r = self.acache[sel[0]]
+        d = r["daily"].iloc[-60:]
+        self.afig.clear()
+        ax = self.afig.add_subplot(111)
+        ax.bar(d.index, d.values, color="#e8a0a0", width=0.8, label="每日新手讨论人数")
+        ax.plot(d.index, d.rolling(3, min_periods=1).mean(), color="#c0392b", lw=1.6, label="3日均")
+        ax.set_title(f"{r['方向']}  {r['阶段']}")
+        ax.legend(fontsize=8, loc="upper left")
+        self.afig.autofmt_xdate()
+        self.afig.tight_layout()
+        self.acanvas.draw()
+
+    def popup(self, new):
+        if not new:
+            return
+        self.bell()
+        msg = "\n".join(f"{r['阶段']}  {r['方向']}：近3天日均 {r['近3天日均人数']:.0f} 人，是此前的 {r['倍数']:.1f} 倍"
+                        for r in new)
+        self.log("新预警：" + msg.replace("\n", "；"))
+        messagebox.showwarning("新手涌入预警", msg + "\n\n②加速：去看价格/成交是否已启动\n③狂热：警惕见顶")
 
     def fill_trend(self, ma, tab):
         self.tma = ma
@@ -294,6 +376,12 @@ class App(tk.Tk):
         for c in d.columns:
             ax.plot(d.index, d[c], lw=1.4, label=c)
         ax.set_ylabel("热度（归一化）" if self.tnorm.get() else "热度（7日均，作者数）")
+        m = self.market.get(self.mkt.get())
+        if m is not None and len(d):
+            ax2 = ax.twinx()
+            mm = m[(m.index >= d.index.min()) & (m.index <= d.index.max())]
+            ax2.plot(mm.index, mm.values, color="#555", lw=1, ls="--", label=self.mkt.get() + "(亿, 右轴)")
+            ax2.legend(loc="upper right", fontsize=9)
         ax.legend(loc="upper left", fontsize=9)
         ax.grid(alpha=.2)
         self.tfig.autofmt_xdate()

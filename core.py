@@ -588,3 +588,182 @@ def heat_trends():
                      "历史分位": (ma[t] <= ma[t].iloc[-1]).mean()})
     tab = pd.DataFrame(rows).sort_values("环比上周", ascending=False, na_position="last")
     return ma, tab
+
+
+# ---------------- 启动预警 ----------------
+STOP_NGRAMS = set("宝妈 小白 新手 第一次 普通人 零基础 分享 记录 一下 自己 我们 真的 怎么 什么 可以 没有 现在 今天 已经 大家 这个 "
+                  "一个 不是 还是 就是 如何 为什么 推荐 攻略 经验 干货 赚钱 理财 投资 副业 创业 买的 开始 终于 一年 一个月".split())
+
+
+def _newbie_df():
+    con = db()
+    df = pd.read_sql("SELECT title, publish_date, liked, collected, author FROM notes "
+                     "WHERE topic='新手涌入' AND publish_date IS NOT NULL", con)
+    con.close()
+    df, _ = clean_notes(df)
+    df["publish_date"] = pd.to_datetime(df["publish_date"])
+    df["who"] = df["author"].fillna("").where(df["author"].fillna("") != "", df.index.astype(str))
+    return df
+
+
+def _launch_stats(daily):
+    """daily: 每日不同作者数。返回 近3天日均 / 基线日均 / 倍数 / 连续升温天数"""
+    daily = daily.asfreq("D", fill_value=0)
+    r3 = daily.iloc[-3:].mean()
+    base = daily.iloc[-31:-3].mean() if len(daily) > 10 else np.nan
+    ma3 = daily.rolling(3, min_periods=1).mean()
+    up = 0
+    for a, b in zip(ma3.iloc[::-1].values[:-1], ma3.iloc[::-1].values[1:]):
+        if a > b:
+            up += 1
+        else:
+            break
+    ratio = (r3 + 0.5) / (base + 0.5) if pd.notna(base) else np.nan
+    return r3, base, ratio, up
+
+
+def stage_of(r3, ratio, up, share):
+    if pd.isna(ratio):
+        return "观察中"
+    if ratio >= 5 and r3 >= 5 or (share >= 0.25 and ratio >= 2.5):
+        return "③狂热"
+    if ratio >= 3 and up >= 2 and r3 >= 3:
+        return "②加速"
+    if ratio >= 2 and r3 >= 2:
+        return "①萌芽"
+    return "-"
+
+
+def launch_signals():
+    """每个投资品/行业：新手提及（按人数）的启动阶段。"""
+    targets = load_json("targets.json")
+    df = _newbie_df()
+    if df.empty:
+        return pd.DataFrame()
+    end = df["publish_date"].max()
+    recent_people = df[df["publish_date"] > end - pd.Timedelta(days=3)]["who"].nunique() or 1
+    rows = []
+    for cat, items in targets.items():
+        for name, pat in items.items():
+            hit = df[df["title"].str.contains(pat, case=False, regex=True, na=False)]
+            if hit.empty:
+                continue
+            daily = hit.groupby("publish_date")["who"].nunique().reindex(
+                pd.date_range(df["publish_date"].min(), end), fill_value=0)
+            r3, base, ratio, up = _launch_stats(daily)
+            share = hit[hit["publish_date"] > end - pd.Timedelta(days=3)]["who"].nunique() / recent_people
+            rows.append({"类别": cat, "方向": name, "阶段": stage_of(r3, ratio, up, share),
+                         "近3天日均人数": r3, "此前日均": base, "倍数": ratio, "连续升温天数": up,
+                         "占新手讨论": share, "daily": daily,
+                         "例子": " / ".join(hit.sort_values("publish_date").tail(2)["title"].str[:20])})
+    order = {"③狂热": 0, "②加速": 1, "①萌芽": 2, "观察中": 3, "-": 4}
+    out = pd.DataFrame(rows)
+    return out.sort_values(["阶段", "倍数"], key=lambda s: s.map(order) if s.name == "阶段" else -s.fillna(0))
+
+
+def new_words(top=15):
+    """不在词表里、但最近在新手笔记里突然变多的词（2-6 字），用来发现词表里没有的新项目。"""
+    df = _newbie_df()
+    if df.empty:
+        return pd.DataFrame()
+    end = df["publish_date"].max()
+    rec = df[df["publish_date"] > end - pd.Timedelta(days=3)]
+    old = df[(df["publish_date"] <= end - pd.Timedelta(days=3)) & (df["publish_date"] > end - pd.Timedelta(days=31))]
+    known = "|".join(p for items in load_json("targets.json").values() for p in items.values())
+
+    def grams(frame):
+        c = {}
+        for title, who in zip(frame["title"], frame["who"]):
+            seen = set()
+            for seg in re.findall(r"[一-鿿]+|[a-zA-Z]{3,}", title or ""):
+                seg = seg.lower()
+                for n in (2, 3, 4, 5, 6):
+                    for i in range(len(seg) - n + 1):
+                        seen.add(seg[i:i + n])
+            for g in seen:
+                c.setdefault(g, set()).add(who)
+        return c
+    gr, go = grams(rec), grams(old)
+    days_old = max(old["publish_date"].nunique(), 1)
+    # 同一批人说的碎片（如"一天涨""涨了好""天涨了好"）其实是一句话：同样人群的只留最长的
+    groups = {}
+    for g, who in gr.items():
+        if len(who) < 3 or g in STOP_NGRAMS or re.search(known, g, re.I):
+            continue
+        k = frozenset(who)
+        if k not in groups or len(g) > len(groups[k]):
+            groups[k] = g
+    rows = []
+    for who, g in groups.items():
+        n = len(who)
+        base = len(go.get(g, ())) / days_old * 3
+        rows.append({"词": g, "近3天人数": n, "此前同期": round(base, 1), "倍数": (n + 1) / (base + 1)})
+    if not rows:
+        return pd.DataFrame()
+    out = pd.DataFrame(rows)
+    out = out[out["倍数"] >= 1.5].sort_values(["倍数", "近3天人数"], ascending=False)
+    keep = []                                  # 再去掉被已选长词包含、人数相近的短词
+    for _, r in out.iterrows():
+        if not any((r["词"] in k["词"] or k["词"] in r["词"]) and
+                   abs(k["近3天人数"] - r["近3天人数"]) <= 0.3 * k["近3天人数"] for k in keep):
+            keep.append(r)
+        if len(keep) >= top:
+            break
+    return pd.DataFrame(keep)
+
+
+def record_alerts(sig):
+    """把新进入 萌芽/加速/狂热 的方向记下来，返回本次新出现（或升级）的预警。"""
+    con = db()
+    con.execute("CREATE TABLE IF NOT EXISTS alerts(day TEXT, target TEXT, stage TEXT, ratio REAL, PRIMARY KEY(day, target))")
+    new = []
+    today = datetime.now().date().isoformat()
+    for _, r in sig.iterrows():
+        if r["阶段"] not in ("①萌芽", "②加速", "③狂热"):
+            continue
+        prev = con.execute("SELECT stage FROM alerts WHERE target=? AND day>=? ORDER BY day DESC LIMIT 1",
+                           (r["方向"], (datetime.now() - timedelta(days=7)).date().isoformat())).fetchone()
+        if prev is None or prev[0] < r["阶段"]:
+            new.append(r)
+        con.execute("INSERT OR REPLACE INTO alerts VALUES(?,?,?,?)", (today, r["方向"], r["阶段"], float(r["倍数"])))
+    con.commit()
+    hist = pd.read_sql("SELECT * FROM alerts ORDER BY day DESC, stage DESC LIMIT 200", con)
+    con.close()
+    return new, hist
+
+
+# ---------------- 市场温度（真金白银，水军刷不了） ----------------
+def _em_get(url):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://data.eastmoney.com/"})
+    return json.loads(urllib.request.urlopen(req, timeout=20).read().decode("utf-8"))
+
+
+def market_series():
+    """两市成交额(亿元)、融资余额(亿元)。取不到的返回空。"""
+    out = {}
+    try:
+        amt = None
+        for secid in ("1.000001", "0.399001"):
+            j = _em_get("https://push2his.eastmoney.com/api/qt/stock/kline/get?secid="
+                        f"{secid}&fields1=f1&fields2=f51,f57&klt=101&fqt=1&beg=20180101&end=20991231")
+            k = [x.split(",") for x in j["data"]["klines"]]
+            s = pd.Series([float(x[1]) / 1e8 for x in k], index=pd.to_datetime([x[0] for x in k]))
+            amt = s if amt is None else amt.add(s, fill_value=0)
+        out["两市成交额"] = amt
+    except Exception:
+        pass
+    try:
+        rows = []
+        for page in range(1, 6):
+            j = _em_get("https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_RZRQ_LSHJ"
+                        f"&columns=ALL&sortColumns=DIM_DATE&sortTypes=-1&pageSize=500&pageNumber={page}")
+            data = (j.get("result") or {}).get("data") or []
+            rows += data
+            if len(data) < 500:
+                break
+        s = pd.Series({pd.to_datetime(r["DIM_DATE"]): float(r["RZYE"]) / 1e8 for r in rows if r.get("RZYE")})
+        out["融资余额"] = s.sort_index()
+    except Exception:
+        pass
+    return out
