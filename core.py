@@ -116,6 +116,9 @@ def extract(payload):
         pub = next((x.get("text") for x in c.get("corner_tag_info") or []
                     if x.get("type") == "publish_time"), None)
         uid = (c.get("user") or {}).get("user_id") or ""
+        ts = c.get("time") or c.get("last_update_time") or it.get("time")   # 毫秒时间戳（有的话）
+        if not pub and isinstance(ts, (int, float)) and ts > 1e12:
+            pub = datetime.fromtimestamp(ts / 1000).strftime("%Y-%m-%d")
         out.append(dict(note_id=it.get("id") or c.get("note_id"),
                         title=c.get("display_title") or c.get("title") or "", publish_raw=pub,
                         liked=parse_count(ii.get("liked_count")),
@@ -265,6 +268,8 @@ def crawl(log=print, scrolls=3, tabs=2, stop=lambda: False):
                 if not it["note_id"] or blocked(it["title"]):
                     continue
                 d = parse_date(it["publish_raw"], now)
+                if d is None:                 # 搜索结果没给发布时间：按"最新"排序时近似为采集当天
+                    d, stats["nodate"] = now.date(), stats.get("nodate", 0) + 1
                 con.execute("INSERT OR IGNORE INTO notes(note_id, topic, keyword, title, publish_date,"
                             " publish_raw, liked, collected, comments, crawled_at, raw_json, author)"
                             " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (
@@ -307,6 +312,10 @@ def crawl(log=print, scrolls=3, tabs=2, stop=lambda: False):
     log(f"开始采集 {len(jobs)} 个关键词，{tabs} 个标签页并行")
     asyncio.run(main())
     log(f"采集完成，共 {stats['total']} 条，用时 {(time.time() - t0) / 60:.1f} 分钟。")
+    if stats.get("nodate"):
+        log(f"其中 {stats['nodate']} 条页面没给发布时间，已按采集日期计算。")
+    if stats["total"] == 0:
+        log("一条都没采到：请检查 ①是否已登录小红书 ②浏览器里是否弹出验证码 ③电脑是否中途休眠")
 
 
 # ---------------- 情绪指数 ----------------
