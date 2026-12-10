@@ -1,7 +1,7 @@
 # 项目交接说明（给新会话的 Claude 看）
 
 小红书情绪雷达：用小红书新手/散户讨论热度做市场情绪反指的 Windows 桌面工具（Tkinter + Playwright）。
-用户在 Windows 上运行，已装 Python；通过 `打包成exe.bat`（PyInstaller）打包成 dist\XHSRadar\XHSRadar.exe。
+用户在 Windows 上运行，已装 Python；通过 `一键安装并启动.bat` 安装（自动装 Python、建 .venv、装依赖、建桌面快捷方式）。用户不会用命令行，一切要一键。小红书用手机号登录。
 
 ## 文件
 - `core.py`：采集（async Playwright，用系统 Edge/Chrome，屏蔽图片，并行标签页，增量停止）、清洗（娱乐/营销引流/同标题洗稿/同账号刷屏）、情绪指数、反指检验、百度指数拉取/导入、启动预警、新词雷达、市场数据（东方财富成交额/融资余额）

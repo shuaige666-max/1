@@ -178,17 +178,27 @@ def launch(p, **kw):
     raise RuntimeError(f"找不到可用的浏览器（Edge/Chrome）：{err}")
 
 
-def login(log=print, url="https://www.xiaohongshu.com/explore"):
+LOGIN_FLAG = os.path.join(HERE, ".logged_in")
+
+
+def login(log=print, url="https://www.xiaohongshu.com/explore", wait=None):
+    """打开浏览器让你登录（手机号验证码、扫码都行）。
+    wait: 界面传入的"等你点「我登录好了」"函数；没有就等你关掉浏览器。"""
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         ctx = launch(p)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(url)
-        log("请在弹出的浏览器里扫码登录，登录好后直接关闭浏览器窗口。")
-        while ctx.pages:
-            time.sleep(1)
+        log("请在弹出的浏览器里登录（手机号+验证码 或 扫码都可以）。")
+        if wait:
+            wait()
+        else:
+            while ctx.pages:
+                time.sleep(1)
         ctx.close()
-    log("登录状态已保存。")
+    if "xiaohongshu" in url:
+        open(LOGIN_FLAG, "w").close()
+    log("登录状态已保存，以后不用再登录（除非小红书让你重新登录）。")
 
 
 async def _alaunch(p, **kw):

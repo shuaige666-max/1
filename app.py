@@ -1,5 +1,6 @@
 """小红书情绪雷达 —— 图形界面。"""
 import json
+import os
 import queue
 import sys
 import threading
@@ -79,7 +80,10 @@ class App(tk.Tk):
 
         bar = ttk.Frame(self, padding=6)
         bar.pack(fill="x")
-        for txt, fn in [("登录小红书", self.do_login), ("采集小红书", self.do_crawl),
+        st = ttk.Style(self)
+        st.configure("Big.TButton", font=("Microsoft YaHei", 12, "bold"), padding=(18, 6))
+        ttk.Button(bar, text="▶ 一键开始", style="Big.TButton", command=self.do_start).pack(side="left", padx=(2, 12))
+        for txt, fn in [("重新登录", self.do_login), ("只采集", self.do_crawl),
                         ("分析", self.do_analyze), ("编辑话题", lambda: self.edit("topics.json")),
                         ("编辑涌入词表", lambda: self.edit("targets.json"))]:
             ttk.Button(bar, text=txt, command=fn).pack(side="left", padx=2)
@@ -164,7 +168,8 @@ class App(tk.Tk):
         t3 = ttk.Frame(nb); nb.add(t3, text="  百度指数回测  ")
         b3 = ttk.Frame(t3, padding=6); b3.pack(fill="x")
         ttk.Button(b3, text="登录百度", command=lambda: self.run_bg(
-            lambda: core.login(self.log, "https://index.baidu.com"))).pack(side="left", padx=2)
+            lambda: core.login(self.log, "https://index.baidu.com",
+                               lambda: self.wait_user("请在弹出的浏览器里登录百度，登录好后点「确定」")))).pack(side="left", padx=2)
         ttk.Button(b3, text="拉取百度指数", command=self.do_baidu).pack(side="left", padx=2)
         ttk.Button(b3, text="导入CSV", command=self.do_csv).pack(side="left", padx=2)
         ttk.Button(b3, text="编辑关键词", command=lambda: self.edit("baidu.json")).pack(side="left", padx=2)
@@ -183,7 +188,8 @@ class App(tk.Tk):
 
         self.logbox = tk.Text(self, height=6, font=("Consolas", 9))
         self.logbox.pack(fill="x", padx=6, pady=(0, 6))
-        self.log("小红书：登录 → 采集 → 分析。百度指数：到「百度指数回测」页 登录百度 → 拉取 → 自动回测，马上有多年历史。")
+        self.log("点左上角「▶ 一键开始」就行：第一次会让你登录小红书（手机号验证码即可），之后自动采集并分析。")
+        self.log("采集时电脑不要睡眠，浏览器窗口别关（可以最小化）。百度指数在「百度指数回测」页。")
         self.log("仅供研究，不构成投资建议。")
         self._last_auto = None
         self.after(300, self.pump)
@@ -240,8 +246,27 @@ class App(tk.Tk):
                 "gap": f"中位 {int(pd.Series(g).median())} 天" if g else "-", "n_ext": len(g)}
 
     # ---------- 小红书 ----------
+    def wait_user(self, msg):
+        """后台线程里调用：弹窗等用户点确定"""
+        ev = threading.Event()
+        self.ui(lambda: (messagebox.showinfo("请登录", msg), ev.set()))
+        ev.wait()
+
+    def _login_xhs(self):
+        core.login(self.log, wait=lambda: self.wait_user(
+            "浏览器里已打开小红书。\n\n请点「登录」，用手机号+验证码登录（扫码也行）。\n\n登录好后，回来点「确定」。"))
+
     def do_login(self):
-        self.run_bg(lambda: core.login(self.log))
+        self.run_bg(self._login_xhs)
+
+    def do_start(self):
+        def go():
+            if not os.path.exists(core.LOGIN_FLAG):
+                self._login_xhs()
+            self.log("开始采集（会弹出浏览器，别关；出现验证码就在浏览器里手动完成）")
+            core.crawl(self.log, self.scrolls.get(), self.tabs.get())
+            self._analyze()
+        self.run_bg(go)
 
     def do_crawl(self):
         self.log("开始采集（会弹出浏览器，别关）。出现验证码就在浏览器里手动完成")
