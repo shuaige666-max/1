@@ -91,11 +91,11 @@ class App(tk.Tk):
         ttk.Checkbutton(bar, text="每天自动采集", variable=self.auto).pack(side="left", padx=(16, 2))
         ttk.Entry(bar, textvariable=self.at, width=6).pack(side="left")
         ttk.Label(bar, text="   并行标签页").pack(side="left")
-        self.tabs = tk.IntVar(value=2)
+        self.tabs = tk.IntVar(value=1)
         ttk.Spinbox(bar, from_=1, to=4, textvariable=self.tabs, width=3).pack(side="left")
         ttk.Label(bar, text=" 下拉次数").pack(side="left")
-        self.scrolls = tk.IntVar(value=3)
-        ttk.Spinbox(bar, from_=1, to=8, textvariable=self.scrolls, width=3).pack(side="left")
+        self.scrolls = tk.IntVar(value=6)
+        ttk.Spinbox(bar, from_=1, to=15, textvariable=self.scrolls, width=3).pack(side="left")
 
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True)
@@ -201,6 +201,11 @@ class App(tk.Tk):
 
     def log(self, m):
         line = f"{datetime.now():%H:%M:%S} {m}\n"
+        try:                       # 同时写到 采集日志.txt，出问题时可以发给开发者
+            with open(os.path.join(core.HERE, "采集日志.txt"), "a", encoding="utf-8") as f:
+                f.write(f"{datetime.now():%Y-%m-%d} {line}")
+        except Exception:
+            pass
         self.ui(lambda: (self.logbox.insert("end", line), self.logbox.see("end")))
 
     def pump(self):

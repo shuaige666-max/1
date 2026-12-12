@@ -212,7 +212,19 @@ async def _alaunch(p, **kw):
     raise RuntimeError(f"找不到可用的浏览器（Edge/Chrome）：{err}")
 
 
-def crawl(log=print, scrolls=3, tabs=2, stop=lambda: False):
+DOM_JS = r"""() => Array.from(document.querySelectorAll('section.note-item, div.note-item')).map(el => {
+  const a = el.querySelector('a[href*="/explore/"], a[href*="/search_result/"], a[href*="/discovery/item/"]');
+  const m = a ? (a.getAttribute('href') || '').match(/\/(?:explore|search_result|discovery\/item)\/([0-9a-zA-Z]{16,})/) : null;
+  const u = el.querySelector('a[href*="/user/profile/"]');
+  const um = u ? (u.getAttribute('href') || '').match(/profile\/([0-9a-zA-Z]+)/) : null;
+  const q = s => { const x = el.querySelector(s); return x ? x.innerText.trim() : ''; };
+  return {id: m ? m[1] : '', uid: um ? um[1] : '', title: q('.title') || q('a.title') || q('.footer span'),
+          like: q('.like-wrapper .count') || q('.count'), time: q('.time') || q('.date'),
+          text: el.innerText.slice(0, 200)};
+})"""
+
+
+def crawl(log=print, scrolls=6, tabs=1, stop=lambda: False):
     """快速采集：
     - 不加载图片/视频/字体（页面快很多）
     - 等到接口返回就继续，不再固定等待
@@ -229,70 +241,107 @@ def crawl(log=print, scrolls=3, tabs=2, stop=lambda: False):
     t0 = time.time()
 
     async def one(page, topic, kw):
-        got = []
+        got, api_urls = [], []
 
         async def on_resp(r):
-            if SEARCH_API in r.url and r.status == 200:
-                try:
-                    got.append(await r.json())
-                except Exception:
-                    pass
+            if "/search/notes" in r.url:
+                api_urls.append(f"{r.status} {r.url[:90]}")
+                if r.status == 200:
+                    try:
+                        got.append(await r.json())
+                    except Exception:
+                        pass
         page.on("response", on_resp)
+        dom_items = {}
         try:
             await page.goto(f"https://www.xiaohongshu.com/search_result?keyword={quote(kw)}"
-                            "&source=web_search_result_notes", wait_until="domcontentloaded")
-            for _ in range(40):                       # 最多等 8 秒第一页数据
-                if got:
+                            "&source=web_search_result_notes", wait_until="domcontentloaded", timeout=30000)
+            for _ in range(50):                       # 最多等 10 秒第一页
+                if got or await page.locator("section.note-item").count():
                     break
                 await asyncio.sleep(0.2)
             try:                                      # 切"最新"
                 await page.get_by_text("筛选", exact=True).first.hover(timeout=1500)
                 await page.get_by_text("最新", exact=True).first.click(timeout=1500)
-                n_before = len(got)
-                for _ in range(25):
-                    if len(got) > n_before:
-                        break
-                    await asyncio.sleep(0.2)
+                await asyncio.sleep(2)
             except Exception:
                 pass
             since = last.get(kw)
-            for _ in range(scrolls):
-                items = [i for r in got for i in extract(r)]
-                dates = [parse_date(i["publish_raw"]) for i in items[-20:]]
-                dates = [d for d in dates if d]
+            for i in range(scrolls + 1):
+                for it in await dom_cards(page):      # 同时从页面上直接读卡片（接口拿不到时兜底）
+                    dom_items.setdefault(it["note_id"], it)
+                if i == scrolls:
+                    break
+                items = [x for r in got for x in extract(r)] + list(dom_items.values())
+                dates = [d for d in (parse_date(x["publish_raw"]) for x in items[-20:]) if d]
                 if since and dates and min(dates).isoformat() < since:
                     break                             # 已翻到上次采过的日期
-                n_before = len(got)
-                await page.mouse.wheel(0, random.randint(3000, 4500))
-                for _ in range(20):
-                    if len(got) > n_before:
-                        break
-                    await asyncio.sleep(0.2)
-                await asyncio.sleep(random.uniform(0.8, 1.8))
+                await page.mouse.wheel(0, random.randint(2500, 3500))
+                await asyncio.sleep(random.uniform(2.0, 3.5))   # 慢一点，等新内容加载完
         finally:
             page.remove_listener("response", on_resp)
 
+        items = {x["note_id"]: x for x in dom_items.values()}
+        items.update({x["note_id"]: x for r in got for x in extract(r) if x["note_id"]})   # 接口数据更全，优先
         now, n = datetime.now(), 0
-        for payload in got:
-            for it in extract(payload):
-                if not it["note_id"] or blocked(it["title"]):
-                    continue
-                d = parse_date(it["publish_raw"], now)
-                if d is None:                 # 搜索结果没给发布时间：按"最新"排序时近似为采集当天
-                    d, stats["nodate"] = now.date(), stats.get("nodate", 0) + 1
-                con.execute("INSERT OR IGNORE INTO notes(note_id, topic, keyword, title, publish_date,"
-                            " publish_raw, liked, collected, comments, crawled_at, raw_json, author)"
-                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (
-                                it["note_id"], topic, kw, it["title"], d.isoformat() if d else None,
-                                it["publish_raw"], it["liked"], it["collected"], it["comments"],
-                                now.isoformat(timespec="seconds"),
-                                json.dumps(it["raw"], ensure_ascii=False), it["author"]))
-                n += 1
+        for it in items.values():
+            if not it["note_id"] or blocked(it["title"]):
+                continue
+            d = parse_date(it["publish_raw"], now)
+            if d is None:                 # 没给发布时间：按"最新"排序时近似为采集当天
+                d, stats["nodate"] = now.date(), stats.get("nodate", 0) + 1
+            con.execute("INSERT OR IGNORE INTO notes(note_id, topic, keyword, title, publish_date,"
+                        " publish_raw, liked, collected, comments, crawled_at, raw_json, author)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (
+                            it["note_id"], topic, kw, it["title"], d.isoformat(), it["publish_raw"],
+                            it["liked"], it["collected"], it["comments"], now.isoformat(timespec="seconds"),
+                            json.dumps(it["raw"], ensure_ascii=False), it["author"]))
+            n += 1
         con.commit()
         stats["total"] += n
-        if not got:
+        if items:
+            stats["fail"] = 0
+            log(f"[{topic}] {kw}: {n} 条（接口 {len(got)} 页，页面卡片 {len(dom_items)} 个）")
+        else:
             stats["fail"] += 1
-        log(f"[{topic}] {kw}: {n} 条" + ("" if got else "  ⚠ 没拿到数据（未登录/验证码？）"))
+            why = await diagnose(page, kw)
+            log(f"[{topic}] {kw}: 0 条  ⚠ {why}；接口记录：{api_urls[:3] or '无'}")
+
+    async def dom_cards(page):
+        try:
+            raw = await page.evaluate(DOM_JS)
+        except Exception:
+            return []
+        out = []
+        for c in raw:
+            if not c.get("id"):
+                continue
+            pub = c.get("time") or next((seg for seg in re.split(r"\s+", c.get("text", ""))
+                                          if parse_date(seg) and re.search(r"前|昨天|\d-\d", seg)), None)
+            out.append(dict(note_id=c["id"], title=c.get("title", ""), publish_raw=pub,
+                            liked=parse_count(c.get("like")), collected=0, comments=0,
+                            author=hashlib.sha1(c["uid"].encode()).hexdigest()[:12] if c.get("uid") else "",
+                            raw={"from": "dom"}))
+        return out
+
+    async def diagnose(page, kw):
+        """拿不到数据时看看页面是什么情况，并截图到 debug 文件夹"""
+        try:
+            txt = (await page.inner_text("body"))[:3000]
+        except Exception:
+            txt = ""
+        try:
+            os.makedirs(os.path.join(HERE, "debug"), exist_ok=True)
+            await page.screenshot(path=os.path.join(HERE, "debug", f"{datetime.now():%H%M%S}_{kw[:8]}.png"))
+        except Exception:
+            pass
+        if any(k in txt for k in ("验证", "滑块", "安全", "异常")):
+            return "页面要求验证（请在浏览器里手动完成）"
+        if "登录" in txt and "搜索" not in txt[:500]:
+            return "可能没登录（点「重新登录」）"
+        if not txt.strip():
+            return "页面没加载出来（网络慢？）"
+        return "页面打开了但没读到笔记（截图已存到 debug 文件夹，发给开发者）"
 
     async def worker(ctx, q):
         page = await ctx.new_page()
@@ -301,18 +350,19 @@ def crawl(log=print, scrolls=3, tabs=2, stop=lambda: False):
             try:
                 await one(page, topic, kw)
             except Exception as e:
-                log(f"[{topic}] {kw}: 出错 {e}")
-            if stats["fail"] >= 4:
-                log("连续拿不到数据，可能触发了验证码：请在浏览器里完成验证后重新采集。已停止。")
+                stats["fail"] += 1
+                log(f"[{topic}] {kw}: 出错 {str(e)[:120]}")
+            if stats["fail"] >= 6:
+                log("连续 6 个关键词拿不到数据，已停止。请看上面 ⚠ 的原因，处理后重新采集。")
                 break
-            await asyncio.sleep(random.uniform(2, 5))
+            await asyncio.sleep(random.uniform(2, 4))
         await page.close()
 
     async def main():
         async with async_playwright() as p:
             ctx = await _alaunch(p, viewport={"width": 1200, "height": 850})
-            await ctx.route("**/*", lambda r: r.abort() if r.request.resource_type in
-                            ("image", "media", "font") else r.continue_())
+            # 只拦视频（最占网速），图片和字体正常加载，避免页面异常
+            await ctx.route("**/*", lambda r: r.abort() if r.request.resource_type == "media" else r.continue_())
             q = asyncio.Queue()
             for j in jobs:
                 q.put_nowait(j)

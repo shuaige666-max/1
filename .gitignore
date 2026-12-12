@@ -8,3 +8,6 @@ build/
 dist/
 __pycache__/
 *.spec
+debug/
+采集日志.txt
+.logged_in
